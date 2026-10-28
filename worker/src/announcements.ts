@@ -74,26 +74,72 @@ async function broadcastToAdminsAndSubscribers(
   return { ownerSent, sentTo };
 }
 
+const USER_AGENT = "Mozilla/5.0 (compatible; ZoomElonBot/1.0; +https://zoom-elon-bot.bek8896ok.workers.dev)";
+
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  ndash: "–",
+  mdash: "—",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  hellip: "…",
+  ouml: "ö",
+  Ouml: "Ö",
+  uuml: "ü",
+  Uuml: "Ü",
+  ccedil: "ç",
+  Ccedil: "Ç",
+};
+
+// HTMLRewriter matndagi entity'larni o'zi ochmaydi - "soat&nbsp;13:00" sana/soat qidiruvini buzardi.
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_match, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&([a-z]+);/gi, (match, name: string) => HTML_NAMED_ENTITIES[name] ?? HTML_NAMED_ENTITIES[name.toLowerCase()] ?? match);
+}
+
 interface AnnouncementInfo {
   url: string | null;
   title: string;
   date: string;
+  page: number;
+}
+
+// Eski e'lonlar keyingi sahifalarga surilib ketadi, tadbiri esa hali oldinda bo'lishi mumkin.
+const LISTING_PAGES = 3;
+
+async function fetchAnnouncementCards(env: Env): Promise<AnnouncementInfo[]> {
+  const cards: AnnouncementInfo[] = [];
+  for (let page = 1; page <= LISTING_PAGES; page++) {
+    try {
+      cards.push(...(await fetchAnnouncementPage(env, page)));
+    } catch (error) {
+      console.error("fetchAnnouncementPage failed", page, error);
+    }
+  }
+  return cards;
 }
 
 /**
- * Scrapes the site's announcements listing page for ALL cards on it (the page returns ~20
- * per load, no infinite scroll needed). The page is plain server-rendered HTML (verified -
- * no client-side JS rendering needed), so HTMLRewriter can extract it directly without a
- * full DOM/browser. Each selector's `element()` callback starts a new slot in its array and
- * `text()` appends into the current (last) slot - since HTMLRewriter fires these strictly in
- * document order, the three arrays end up aligned by card index.
+ * Scrapes one page of the site's announcements listing for ALL cards on it (~20 per page).
+ * The page is plain server-rendered HTML (verified - no client-side JS rendering needed), so
+ * HTMLRewriter can extract it directly without a full DOM/browser. Each selector's `element()`
+ * callback starts a new slot in its array and `text()` appends into the current (last) slot -
+ * since HTMLRewriter fires these strictly in document order, the three arrays end up aligned
+ * by card index.
  */
-async function fetchAnnouncementCards(env: Env): Promise<AnnouncementInfo[]> {
-  const res = await fetch(env.ANNOUNCEMENTS_URL, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (compatible; ZoomElonBot/1.0; +https://zoom-elon-bot.bek8896ok.workers.dev)",
-    },
-  });
+async function fetchAnnouncementPage(env: Env, page: number): Promise<AnnouncementInfo[]> {
+  const pageUrl = new URL(env.ANNOUNCEMENTS_URL);
+  pageUrl.searchParams.set("page", String(page));
+  const res = await fetch(pageUrl.toString(), { headers: { "User-Agent": USER_AGENT } });
   if (!res.ok) return [];
 
   const hrefs: (string | null)[] = [];
@@ -134,27 +180,23 @@ async function fetchAnnouncementCards(env: Env): Promise<AnnouncementInfo[]> {
     if (!href) continue;
     cards.push({
       url: new URL(href, env.ANNOUNCEMENTS_URL).toString(),
-      title: titles[i].trim(),
-      date: dates[i].trim(),
+      title: decodeHtmlEntities(titles[i]).trim(),
+      date: decodeHtmlEntities(dates[i]).trim(),
+      page,
     });
   }
   return cards;
 }
 
-/**
- * Plain text of the announcement's own body (div.blog-content) - where the actual event
- * date/time lives. Fetching 20 cards' worth of detail pages back-to-back occasionally hits
- * a transient network hiccup, so this retries once before giving up - a caller seeing null
- * here must NOT treat it as "this announcement isn't about Zoom" (see pollForNewAnnouncements).
- */
-async function fetchArticleBodyText(url: string): Promise<string | null> {
+// "gone" = aniq 404 (e'lon o'chirilgan); "error" = vaqtinchalik xato - uni hech qachon "o'chirilgan" yoki "ZOOM emas" deb talqin qilmang.
+type ArticleFetch = { kind: "ok"; text: string } | { kind: "gone" } | { kind: "error" };
+
+/** E'lonning o'z matni (div.blog-content) - tadbirning haqiqiy sana/soati shu yerda. Vaqtinchalik xatoda bir marta qayta uriniladi. */
+async function fetchArticle(url: string): Promise<ArticleFetch> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; ZoomElonBot/1.0; +https://zoom-elon-bot.bek8896ok.workers.dev)",
-        },
-      });
+      const res = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
+      if (res.status === 404) return { kind: "gone" };
       if (res.ok) {
         let recording = false;
         let seen = 0;
@@ -173,56 +215,108 @@ async function fetchArticleBodyText(url: string): Promise<string | null> {
         });
 
         await rewriter.transform(res).text();
-        return text.trim() || null;
+        const decoded = decodeHtmlEntities(text).trim();
+        if (decoded) return { kind: "ok", text: decoded };
       }
     } catch (error) {
-      console.error("fetchArticleBodyText failed", url, error);
+      console.error("fetchArticle failed", url, error);
     }
     if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  return null;
+  return { kind: "error" };
 }
 
 interface EventDateInfo {
-  isoDate: string; // YYYY-MM-DD, taqvim hisob-kitobi uchun (1 kun oldin eslatish)
-  timeText: string; // odam o'qiydigan qism, masalan "soat 12:00"
+  isoDate: string; // YYYY-MM-DD
+  timeText: string; // masalan "soat 09:00"
+  confident: boolean; // sana ham, soat ham matnning o'zidan o'qildi (AI ishlatilmadi)
 }
+
+type AiDateInfo = Omit<EventDateInfo, "confident">;
 
 const UZBEK_MONTHS: Record<string, number> = {
   yanvar: 1, fevral: 2, mart: 3, aprel: 4, may: 5, iyun: 6, iyul: 7,
   avgust: 8, sentabr: 9, sentyabr: 9, oktabr: 10, oktyabr: 10, noyabr: 11, dekabr: 12,
 };
 
-/**
- * Matnning boshida (sana odatda shu yerda keladi) qaysi oy nomi tilga olinganini topadi -
- * AI qaytargan isoDate'ni shunga qarshi tekshirish uchun (quyida ko'ring).
- */
+// Sana/soat e'lon boshida keladi; undan keyin "10.00.11" kabi ixtisoslik shifrlari bor (AI aynan ularni soat/sana deb o'qib adashgan).
+const DATE_TIME_WINDOW = 400;
+
+const MONTH_NAME_DATE = new RegExp(`(?<!\\d)(\\d{1,2})\\s*[-–]?\\s*(${Object.keys(UZBEK_MONTHS).join("|")})`, "gi");
+const NUMERIC_DATE = /(?<![\d.])(\d{1,2})\.(\d{1,2})\.(20\d{2})(?!\d)/g;
+const YEAR_MENTION = /(?<!\d)(20\d{2})\s*[-–]?\s*y/gi;
+const TIME_PATTERNS = [
+  /soat\s*(\d{1,2})\s*[:.]\s*(\d{2})(?!\d)/i,
+  /soat\s*(\d{1,2})(?![\d:.])/i,
+  /(?<![\d.:])(\d{1,2})\s*:\s*(\d{2})(?![\d.:])/,
+];
+
+function findEventTime(text: string): { hour: number; minute: number; index: number } | null {
+  const window = text.slice(0, DATE_TIME_WINDOW);
+  for (const pattern of TIME_PATTERNS) {
+    const m = pattern.exec(window);
+    if (!m) continue;
+    const hour = parseInt(m[1], 10);
+    const minute = m[2] === undefined ? 0 : parseInt(m[2], 10);
+    if (hour <= 23 && minute <= 59) return { hour, minute, index: m.index };
+  }
+  return null;
+}
+
+function toIsoDate(year: number, month: number, day: number): string | null {
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function inferYear(month: number, day: number): number {
+  const today = tashkentDateString(0);
+  const thisYear = parseInt(today.slice(0, 4), 10);
+  const candidate = toIsoDate(thisYear, month, day);
+  // Dekabrda e'lon qilingan yanvar tadbiri kelasi yilga tegishli.
+  if (candidate && Date.parse(today) - Date.parse(candidate) > 180 * 24 * 60 * 60 * 1000) return thisYear + 1;
+  return thisYear;
+}
+
+function findEventDate(text: string, timeIndex: number | null): string | null {
+  const window = text.slice(0, DATE_TIME_WINDOW);
+  const candidates: { day: number; month: number; year: number | null; index: number }[] = [];
+  for (const m of window.matchAll(MONTH_NAME_DATE)) {
+    candidates.push({ day: parseInt(m[1], 10), month: UZBEK_MONTHS[m[2].toLowerCase()], year: null, index: m.index ?? 0 });
+  }
+  for (const m of window.matchAll(NUMERIC_DATE)) {
+    candidates.push({ day: parseInt(m[1], 10), month: parseInt(m[2], 10), year: parseInt(m[3], 10), index: m.index ?? 0 });
+  }
+  if (candidates.length === 0) return null;
+
+  // Tadbir sanasi o'z soatining yonida turadi - matnda boshqa sana tilga olinsa ham shu tanlanadi.
+  const anchor = timeIndex ?? 0;
+  candidates.sort((a, b) => Math.abs(a.index - anchor) - Math.abs(b.index - anchor));
+  const best = candidates[0];
+
+  let year = best.year;
+  if (year === null) {
+    const years = [...window.matchAll(YEAR_MENTION)].map((m) => ({ year: parseInt(m[1], 10), index: m.index ?? 0 }));
+    years.sort((a, b) => Math.abs(a.index - best.index) - Math.abs(b.index - best.index));
+    year = years[0]?.year ?? inferYear(best.month, best.day);
+  }
+  return toIsoDate(year, best.month, best.day);
+}
+
+function formatTime(t: { hour: number; minute: number }): string {
+  return `soat ${String(t.hour).padStart(2, "0")}:${String(t.minute).padStart(2, "0")}`;
+}
+
+/** Matn boshida qaysi oy nomi tilga olinganini topadi - AI qaytargan sanani tekshirish uchun. */
 function mentionedMonth(articleText: string): number | null {
-  const prefix = articleText.slice(0, 300).toLowerCase();
+  const prefix = articleText.slice(0, DATE_TIME_WINDOW).toLowerCase();
   for (const [name, num] of Object.entries(UZBEK_MONTHS)) {
     if (prefix.includes(name)) return num;
   }
   return null;
 }
 
-/**
- * Matnning boshidagi "soat N:MM" iborasini oddiy regex orqali (AI'siz) to'g'ridan-to'g'ri
- * o'qiydi. Sayt HTML'ida sana va soat orasida ko'pincha &nbsp; (maxsus bo'shliq belgisi)
- * ishlatiladi - masalan "soat 9&nbsp;:00" - bu AI'ni chalg'itib, vaqtni butunlay boshqacha
- * (masalan "10:00") deb o'qishiga sabab bo'lgani jonli holatda aniqlangan. \s JavaScript'da
- *  'ni ham o'z ichiga oladi, shuning uchun bu bo'shliqlardan qat'iy nazar to'g'ri ishlaydi.
- */
-function mentionedTime(articleText: string): { hour: number; minute: number } | null {
-  const prefix = articleText.slice(0, 300);
-  const match = prefix.match(/soat\s*(\d{1,2})\s*[:.]\s*(\d{2})/i);
-  if (!match) return null;
-  const hour = parseInt(match[1], 10);
-  const minute = parseInt(match[2], 10);
-  if (Number.isNaN(hour) || Number.isNaN(minute) || hour > 23 || minute > 59) return null;
-  return { hour, minute };
-}
-
-async function extractEventDateInfoOnce(env: Env, articleText: string): Promise<EventDateInfo | null> {
+async function extractEventDateInfoOnce(env: Env, articleText: string): Promise<AiDateInfo | null> {
   try {
     const systemPrompt =
       "Quyidagi e'lon matnidan tadbir (himoya/seminar/konferensiya) o'tkaziladigan ANIQ sana va soatni toping. " +
@@ -256,50 +350,28 @@ async function extractEventDateInfoOnce(env: Env, articleText: string): Promise<
 }
 
 /**
- * Meaning-based (not regex-pattern) extraction of the event's actual date/time from the
- * announcement's own body text - the listing page's "date" is just the publish date, not
- * when the defense/seminar happens. Qat'iy "YYYY-MM-DD | soat HH:MM" formatda so'raladi,
- * shunda isoDate ustida taqvim hisob-kitobi (ertaga - bugun) ishonchli ishlaydi.
- *
- * Jonli tekshirishda aniqlangan haqiqiy nosozlik: AI (bepul, tez model) ba'zan OYNI noto'g'ri
- * o'qiydi - masalan "12-oktyabr" matnini "2026-12-12" (dekabr!) yoki hatto soatni ham xato
- * ("16:00" o'rniga "10:00") deb qaytargan, aynan shu holda qayta so'ralganda esa darhol
- * to'g'ri javob bergan - ya'ni bu formatga mos, lekin MAZMUNAN xato natija, oddiy "NOANIQ"
- * tekshiruvi buni ushlab ololmaydi. Shuning uchun qo'shimcha himoya: matn boshida tilga
- * olingan oy nomini (masalan "oktyabr") aniqlab, AI qaytargan isoDate'dagi oy bilan
- * solishtiramiz - mos kelmasa, bu AI xatosi deb hisoblanadi va qayta so'raladi (eng ko'p
- * 3 marta), hammasi muvaffaqiyatsiz bo'lsa - null (keyingi soatlik tekshiruvda qayta
- * urinib ko'riladi, xato ma'lumot hech qachon saqlanmaydi).
- *
- * Xuddi shunday, vaqt (soat) uchun ham AI'ga ishonmaymiz - jonli holatda "soat 9:00" matnli
- * tadbir AI tomonidan "soat 10:00" deb noto'g'ri o'qilgani aniqlangan (sababi - sahifadagi
- * &nbsp; belgisi). Matndan regex orqali aniq topilgan vaqt bo'lsa, u har doim AI natijasidan
- * USTUN qo'yiladi - qayta so'rashga ham hojat yo'q, chunki bu oddiy matn izlash hech qachon
- * "noto'g'ri tushunib" xato qilmaydi.
+ * Tadbirning haqiqiy sana/soati (e'lon joylangan sana emas). Avval matnning o'zidan aniq
+ * o'qiladi - AI jonli tekshiruvda 36 e'londan 5 tasida soatni, ba'zilarida sanani ham xato
+ * o'qigan. AI faqat matn odatiy shaklda bo'lmaganda zaxira sifatida (allowAi bo'lsa) ishlatiladi.
  */
-async function extractEventDateInfo(env: Env, articleText: string): Promise<EventDateInfo | null> {
-  const expectedMonth = mentionedMonth(articleText);
-  const exactTime = mentionedTime(articleText);
+async function extractEventDateInfo(env: Env, articleText: string, allowAi: boolean): Promise<EventDateInfo | null> {
+  const time = findEventTime(articleText);
+  const isoDate = findEventDate(articleText, time?.index ?? null);
+  if (isoDate && time) return { isoDate, timeText: formatTime(time), confident: true };
+  if (!allowAi) return null;
 
+  const expectedMonth = mentionedMonth(articleText);
   for (let attempt = 0; attempt < 3; attempt++) {
     const info = await extractEventDateInfoOnce(env, articleText);
-    if (!info) continue; // AI "NOANIQ" dedi yoki format mos kelmadi - qayta urinamiz
-
-    const extractedMonth = parseInt(info.isoDate.slice(5, 7), 10);
-    if (expectedMonth !== null && expectedMonth !== extractedMonth) {
+    if (!info) continue;
+    if (!isoDate && expectedMonth !== null && parseInt(info.isoDate.slice(5, 7), 10) !== expectedMonth) {
       console.error("Month mismatch in AI date extraction, retrying", info.isoDate, "expected month", expectedMonth);
       continue;
     }
-
-    if (exactTime) {
-      const hh = String(exactTime.hour).padStart(2, "0");
-      const mm = String(exactTime.minute).padStart(2, "0");
-      return { isoDate: info.isoDate, timeText: `soat ${hh}:${mm}` };
-    }
-
-    return info;
+    return { isoDate: isoDate ?? info.isoDate, timeText: time ? formatTime(time) : info.timeText, confident: false };
   }
 
+  if (isoDate) return { isoDate, timeText: "(soatini e'londan ko'ring)", confident: false };
   return null;
 }
 
@@ -331,6 +403,14 @@ function parseTimeOfDay(timeText: string): { hour: number; minute: number } | nu
   const minute = parseInt(match[2], 10);
   if (Number.isNaN(hour) || Number.isNaN(minute) || hour > 23 || minute > 59) return null;
   return { hour, minute };
+}
+
+function sameSchedule(a: { isoDate: string; timeText: string }, b: { isoDate: string; timeText: string }): boolean {
+  if (a.isoDate !== b.isoDate) return false;
+  const ta = parseTimeOfDay(a.timeText);
+  const tb = parseTimeOfDay(b.timeText);
+  if (ta && tb) return ta.hour === tb.hour && ta.minute === tb.minute;
+  return a.timeText === b.timeText;
 }
 
 const SEEN_KEY = "announcements:seen_urls";
@@ -398,12 +478,9 @@ export function formatEventLine(ev: PendingEvent): string {
 }
 
 /**
- * Saytdagi TO'LIQ ro'yxatni (bitta emas, barcha kartalarni) skanerlaydi va hali ko'rilmagan
- * har bir e'lonni tekshiradi - avvalgi versiya faqat ro'yxatning eng tepasidagi (eng yangi)
- * kartani kuzatgani uchun, o'rtada bir vaqtda bir nechta yangi e'lon chiqsa (yoki ro'yxat
- * o'rtasida allaqachon turgan, hali ko'rilmagan eski e'lonlar bo'lsa) ularni butunlay
- * o'tkazib yuborar edi. ZOOM haqida bo'lgan har bir yangi e'lon "kutilayotgan eslatmalar"
- * ro'yxatiga qo'shiladi.
+ * Ro'yxatning birinchi LISTING_PAGES sahifasini skanerlaydi va hali ko'rilmagan har bir e'lonni
+ * tekshiradi. ZOOM haqida bo'lgan har bir yangi e'lon "kutilayotgan eslatmalar" ro'yxatiga
+ * qo'shiladi.
  */
 async function pollForNewAnnouncements(env: Env): Promise<void> {
   const cards = await fetchAnnouncementCards(env);
@@ -412,14 +489,24 @@ async function pollForNewAnnouncements(env: Env): Promise<void> {
   const seen = await getSeenUrls(env);
   const seenSet = new Set(seen);
 
+  // Sahifalar o'qilayotganda yangi e'lon chiqsa, bitta karta ikki sahifada ko'rinishi mumkin.
+  const newCards: (AnnouncementInfo & { url: string })[] = [];
+  const queued = new Set<string>();
+  for (const card of cards) {
+    if (!card.url || seenSet.has(card.url) || queued.has(card.url)) continue;
+    queued.add(card.url);
+    newCards.push({ ...card, url: card.url });
+  }
+  if (newCards.length === 0) return;
+
   // Ro'yxatda eng yangisi tepada turadi - eskisidan yangisiga qarab ishlov beramiz, shunda
   // bir nechta yangi e'lon bo'lsa xabarlar xronologik tartibda ketadi.
-  const newCards = cards.filter((c): c is AnnouncementInfo & { url: string } => Boolean(c.url) && !seenSet.has(c.url as string)).reverse();
-  if (newCards.length === 0) return;
+  newCards.reverse();
 
   const pending = await getPending(env);
   const pendingUrls = new Set(pending.map((p) => p.url));
   const tg = telegramApi(env.TELEGRAM_BOT_TOKEN);
+  const today = tashkentDateString(0);
 
   for (const card of newCards) {
     if (pendingUrls.has(card.url)) {
@@ -428,29 +515,27 @@ async function pollForNewAnnouncements(env: Env): Promise<void> {
     }
 
     try {
-      const articleText = await fetchArticleBodyText(card.url);
-      if (!articleText) {
-        // Maqola matnini o'qib bo'lmadi (vaqtinchalik tarmoq xatosi bo'lishi mumkin) -
-        // "ko'rilgan" deb belgilamaymiz, keyingi soatlik tekshiruvda qayta urinib ko'radi.
-        // Buni "ZOOM emas" deb xato xulosa chiqarib, butunlay yo'qotib qo'yish mumkin emas.
-        continue;
-      }
+      const article = await fetchArticle(card.url);
+      // O'qib bo'lmadi - "ko'rilgan" deb belgilamaymiz, keyingi soatda qayta urinib ko'riladi.
+      if (article.kind !== "ok") continue;
 
-      seen.push(card.url); // endi maqola muvaffaqiyatli o'qildi - qayta ko'rib chiqilmaydi
+      seen.push(card.url);
 
-      const mentionsZoom = /zoom/i.test(card.title) || /zoom/i.test(articleText);
+      const mentionsZoom = /zoom/i.test(card.title) || /zoom/i.test(article.text);
       if (!mentionsZoom) continue; // faqat ZOOM orqali o'tkaziladigan e'lonlar kerak
 
-      const eventInfo = await extractEventDateInfo(env, articleText);
+      const eventInfo = await extractEventDateInfo(env, article.text, true);
 
-      if (!eventInfo) {
-        // Sana aniqlanmasa 1 kun oldin eslatib bo'lmaydi - imkoniyatni boy bermaslik uchun
-        // shu holatda darhol xabar beramiz.
-        await broadcastToAdminsAndSubscribers(
-          env,
-          tg,
-          `📢 Yangi ZOOM e'lon (aniq sanasini avtomatik topib bo'lmadi):\n\n${card.title}\n📅 E'lon joylangan sana: ${card.date}\n🔗 ${card.url}`,
-        );
+      // AI taxmini o'tgan sanani bersa - bu deyarli har doim xato o'qish; jimgina tashlab yubormaymiz.
+      if (!eventInfo || (!eventInfo.confident && eventInfo.isoDate < today)) {
+        // Eski sahifalardagi e'lonlar haqida bunday ogohlantirish yuborish ortiqcha shovqin bo'lardi.
+        if (card.page === 1) {
+          await broadcastToAdminsAndSubscribers(
+            env,
+            tg,
+            `📢 Yangi ZOOM e'lon (aniq sanasini avtomatik topib bo'lmadi):\n\n${card.title}\n📅 E'lon joylangan sana: ${card.date}\n🔗 ${card.url}`,
+          );
+        }
         continue;
       }
 
@@ -468,69 +553,83 @@ async function pollForNewAnnouncements(env: Env): Promise<void> {
 }
 
 /**
- * Kutilayotgan tadbirlardan qaysi biri saytdan o'chirilgan (bekor qilingan/orqaga olingan)
- * bo'lsa, "kutilayotgan eslatmalar" ro'yxatidan olib tashlaydi - aks holda bot allaqachon
- * o'chirilgan tadbir haqida ham (hali to'g'ri bo'lgan paytda yozib olingani uchun) eslatma
- * yuborib yuboraveradi. Har bir e'lon sahifasi hali mavjudmi - shunchaki HEAD so'rov bilan
- * tekshiriladi (engil, maqola matnini yuklab olish shart emas). Faqat ANIQ 404 holatida olib
- * tashlaymiz - tarmoq xatosi yoki boshqa vaqtinchalik muammo bo'lsa, xavfsizlik uchun
- * ro'yxatda qoldiramiz (bitta vaqtinchalik uzilish sababli haqiqiy tadbirni yo'qotib
- * qo'yish mumkin emas).
- *
- * Agar o'chirilgan tadbir haqida allaqachon eslatma yuborilgan bo'lsa (reminded: true),
- * qo'shimcha "bekor qilindi" xabari yuborish o'rniga - o'sha ESLATMANING O'ZINI har bir
- * qabul qiluvchining chatidan o'chirib tashlaymiz (Telegram buni sentTo'da saqlangan har
- * bir chat+xabar ID orqali imkon beradi). Shunda foydalanuvchi "qaysi e'lon bekor qilindi"
- * deb o'ylab o'tirmaydi - eslatmaning o'zi ko'rinmay qoladi. Telegram xabarni faqat 48
- * soatgacha o'chirishga ruxsat beradi; shu muddatdan o'tib ketgan yoki sentTo umuman
- * saqlanmagan (eski, bu funksiya qo'shilishidan oldingi) holatlarda - FAQAT o'sha bitta
- * chatga matn orqali tuzatish xabari yuboriladi (qolganlariga tegmaydi).
+ * Saytdan o'chirilgan e'lon haqida allaqachon yuborilgan eslatmani har bir qabul qiluvchidan
+ * o'chiradi. Telegram faqat 48 soatgacha o'chirishga ruxsat beradi - o'chmagan chatga (yoki
+ * sentTo saqlanmagan eski yozuvda - hammaga) matn orqali tuzatish yuboriladi.
  */
-async function pruneDeletedEvents(env: Env): Promise<void> {
+async function retractRemovedEvent(env: Env, tg: ReturnType<typeof telegramApi>, ev: PendingEvent): Promise<void> {
+  if (ev.sentTo && ev.sentTo.length > 0) {
+    for (const ref of ev.sentTo) {
+      const deleted = await tg.deleteMessage(ref.chatId, ref.messageId);
+      if (!deleted) {
+        await tg.sendMessage(ref.chatId, `❌ E'lon bekor qilindi yoki saytdan olib tashlandi:\n\n${ev.title}\n🗓 ${ev.isoDate}, ${ev.timeText}`);
+      }
+    }
+    return;
+  }
+  await broadcastToAdminsAndSubscribers(
+    env,
+    tg,
+    `❌ E'lon bekor qilindi yoki saytdan olib tashlandi (ilgari eslatma yuborilgan edi):\n\n${ev.title}\n🗓 ${ev.isoDate}, ${ev.timeText}`,
+  );
+}
+
+// Bepul tarifda bitta ishga tushishda 50 ta tashqi so'rov chegarasi bor - eslatmalar yuborishga ham joy qolsin.
+const SYNC_CAP = 25;
+
+/**
+ * Sayt e'lonni joylagandan keyin ham uni o'chirishi yoki sana/soatini o'zgartirishi mumkin -
+ * bot birinchi o'qigan ma'lumotga yopishib qolmasligi uchun har soatda eng yaqin tadbirlar
+ * saytdan qayta o'qiladi. Faqat matndan ANIQ o'qilgan natija hisobga olinadi: AI taxmini har
+ * soatda o'zgarib, tadbirni noto'g'ri kunga surib (yoki "o'tib ketgan" deb) yo'qotib qo'yishi
+ * mumkin edi. Eslatmasi yuborilgan tadbirning sanasi/soati o'zgarsa - eski xabar o'chiriladi
+ * va to'g'ri vaqtda yangisi yuboriladi.
+ */
+async function syncPendingWithSite(env: Env): Promise<void> {
   const pending = await getPending(env);
   if (pending.length === 0) return;
 
   const tg = telegramApi(env.TELEGRAM_BOT_TOKEN);
+  const today = tashkentDateString(0);
+  const toCheck = new Set(
+    pending
+      .filter((ev) => ev.isoDate >= today)
+      .sort((a, b) => a.isoDate.localeCompare(b.isoDate))
+      .slice(0, SYNC_CAP),
+  );
+
   const remaining: PendingEvent[] = [];
   let changed = false;
 
   for (const ev of pending) {
-    try {
-      const res = await fetch(ev.url, {
-        method: "HEAD",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; ZoomElonBot/1.0; +https://zoom-elon-bot.bek8896ok.workers.dev)",
-        },
-      });
-      if (res.status === 404) {
-        changed = true;
-        if (ev.reminded && ev.sentTo && ev.sentTo.length > 0) {
-          for (const ref of ev.sentTo) {
-            const deleted = await tg.deleteMessage(ref.chatId, ref.messageId);
-            if (!deleted) {
-              // O'chirib bo'lmadi (48 soatdan o'tgan yoki boshqa sabab) - shu bitta
-              // odamga tuzatish xabarini matn orqali yuboramiz, aks holda eski
-              // ma'lumotga ishonib qolaveradi.
-              await tg.sendMessage(
-                ref.chatId,
-                `❌ E'lon bekor qilindi yoki saytdan olib tashlandi:\n\n${ev.title}\n🗓 ${ev.isoDate}, ${ev.timeText}`,
-              );
-            }
-          }
-        } else if (ev.reminded) {
-          // Eski yozuv - qayerga yuborilgani saqlanmagan, aniq kimga yuborishni bilmaymiz.
-          await broadcastToAdminsAndSubscribers(
-            env,
-            tg,
-            `❌ E'lon bekor qilindi yoki saytdan olib tashlandi (ilgari eslatma yuborilgan edi):\n\n${ev.title}\n🗓 ${ev.isoDate}, ${ev.timeText}`,
-          );
-        }
-        continue; // ro'yxatdan olib tashlanadi
-      }
-    } catch (error) {
-      console.error("pruneDeletedEvents: failed to check", ev.url, error);
-      // Tarmoq xatosi - xavfsiz tomonda qolib, ro'yxatda saqlaymiz (keyingi safar qayta tekshiriladi).
+    if (!toCheck.has(ev)) {
+      remaining.push(ev);
+      continue;
     }
+
+    const article = await fetchArticle(ev.url);
+
+    if (article.kind === "gone") {
+      changed = true;
+      if (ev.reminded) await retractRemovedEvent(env, tg, ev);
+      continue; // ro'yxatdan olib tashlanadi
+    }
+
+    if (article.kind === "ok") {
+      const fresh = await extractEventDateInfo(env, article.text, false);
+      if (fresh && !sameSchedule(fresh, ev)) {
+        console.error("Event schedule changed on site", ev.url, `${ev.isoDate} ${ev.timeText}`, "->", `${fresh.isoDate} ${fresh.timeText}`);
+        if (ev.reminded && ev.sentTo) {
+          for (const ref of ev.sentTo) await tg.deleteMessage(ref.chatId, ref.messageId);
+        }
+        ev.isoDate = fresh.isoDate;
+        ev.timeText = fresh.timeText;
+        ev.reminded = false;
+        delete ev.sentTo;
+        changed = true;
+      }
+    }
+
     remaining.push(ev);
   }
 
@@ -591,25 +690,22 @@ async function sendDueReminders(env: Env): Promise<void> {
 }
 
 /**
- * Runs on the Cron Trigger (har soatda). Ikki ish qiladi: (1) saytdagi TO'LIQ ro'yxatni
- * skanerlab, hali ko'rilmagan har bir ZOOM e'lonni "kutilayotgan eslatmalar" ro'yxatiga
- * qo'shadi, (2) shu ro'yxatdagi tadbirlardan qaysi biri ertaga (soat 17:00da) yoki bugun
- * bo'lib o'tishini tekshirib, bir marta (reminded flag orqali) eslatma yuboradi.
+ * Runs on the Cron Trigger (har soatda): (1) saytdagi ro'yxatning birinchi sahifalaridan yangi
+ * ZOOM e'lonlarni qo'shadi, (2) kutilayotgan tadbirlarni saytdagi hozirgi holat bilan
+ * solishtiradi (o'chirilgan / sanasi o'zgargan), (3) vaqti kelganlariga bir marta eslatma
+ * yuboradi. Uchalasi mustaqil - biri xato bersa ham qolganlari ishlayveradi. Tartib muhim:
+ * eslatma har doim saytdagi eng so'nggi ma'lumot bilan yuborilishi uchun (2) (3)dan oldin.
  */
 export async function checkAnnouncements(env: Env): Promise<void> {
-  // Uchalasi ham bir-biridan mustaqil ishlaydi - biri xato bersa ham qolganlari baribir
-  // ishlashi kerak (masalan, saytga ulanib bo'lmasa ham, mavjud eslatmalar yuborilaversin).
-  // Tartib muhim: pruneDeletedEvents sendDueReminders'dan OLDIN ishlaydi - shunda bir xil
-  // tekshiruvda o'chirilgan e'lon haqida eslatma yuborib yuborish mumkin emas.
   try {
     await pollForNewAnnouncements(env);
   } catch (error) {
     console.error("pollForNewAnnouncements failed", error);
   }
   try {
-    await pruneDeletedEvents(env);
+    await syncPendingWithSite(env);
   } catch (error) {
-    console.error("pruneDeletedEvents failed", error);
+    console.error("syncPendingWithSite failed", error);
   }
   try {
     await sendDueReminders(env);
