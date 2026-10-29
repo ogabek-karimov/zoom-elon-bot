@@ -55,6 +55,34 @@ const WELCOME_TEXT =
   "muhokamasi, (PhD yoki DSc) dissertatsiyasi himoyasi Ilmiy kengash majlislari zoom online " +
   "platforma orqali bo'lib o'tishi haqida xabardor qilib turadi.";
 
+/**
+ * Admin uchun: tanishtiruv + panel tugmasi + ertangi va bugungi (vaqti o'tmagan) tadbirlar.
+ * /start'da ham, admin tayinlangan zahoti ham chaqiriladi - odam /start'ni tayinlanishdan
+ * oldin bosgan bo'lsa ham eslatmalardan quruq qolmasin.
+ */
+async function sendAdminWelcome(
+  tg: ReturnType<typeof telegramApi>,
+  env: Env,
+  chatId: number,
+  justAppointed: boolean,
+): Promise<void> {
+  await syncAdminMenuButton(tg, env, chatId, true);
+  const intro = justAppointed ? "✅ Siz botga admin etib tayinlandingiz - endi barcha ZOOM eslatmalari sizga ham keladi.\n\n" : "";
+  const sent = await tg.sendMessage(
+    chatId,
+    `${intro}${WELCOME_TEXT}\n\nBoshqaruv panelini ochish uchun ☰ Menu tugmasini yoki /panel buyrug'ini bosing.`,
+    panelKeyboard(`${env.APP_BASE_URL}/app`),
+  );
+  // Hali /start bosmagan - Telegram xabar yuborishga ruxsat bermaydi; ro'yxatni /start bosganda oladi.
+  if (sent === null) return;
+
+  const catchUp = await getStartCatchUp(env);
+  if (catchUp.length > 0) {
+    const lines = catchUp.map(formatEventLine).join("\n\n");
+    await tg.sendMessage(chatId, `📋 Yaqin orada bo'lib o'tadigan ZOOM tadbirlar:\n\n${lines}`);
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -156,8 +184,8 @@ async function handleApiAction(request: Request, env: Env): Promise<Response> {
       const targetId = parseInt(value, 10);
       if (Number.isNaN(targetId)) return new Response("Noto'g'ri ID.", { status: 400 });
       const added = await addAdmin(env, targetId);
-      if (added) await syncAdminMenuButton(telegramApi(env.TELEGRAM_BOT_TOKEN), env, targetId, true);
       if (name.trim()) await setAdminName(env, targetId, name);
+      if (added) await sendAdminWelcome(telegramApi(env.TELEGRAM_BOT_TOKEN), env, targetId, true);
       break;
     }
     case "set_admin_name": {
@@ -281,22 +309,7 @@ async function handleCommand(
       await addSubscriber(env, userId);
 
       if (await isAdmin(env, userId)) {
-        await syncAdminMenuButton(tg, env, userId, true);
-        await tg.sendMessage(
-          chatId,
-          `${WELCOME_TEXT}\n\nBoshqaruv panelini ochish uchun ☰ Menu tugmasini yoki /panel buyrug'ini bosing.`,
-          panelKeyboard(`${env.APP_BASE_URL}/app`),
-        );
-
-        // Admin (yangi tayinlangan bo'lsa ham) xabarsiz qolmasin - ertaga bo'ladigan tadbir
-        // (bo'lsa) va bugun bo'ladigan, lekin vaqti hali o'tmagan tadbir (bo'lsa) darhol
-        // yuboriladi. Bu odatdagi 17:00dagi eslatmani ALMASHTIRMAYDI - shunchaki hozir
-        // ko'rib qo'yishi uchun qo'shimcha, tezkor xabar.
-        const catchUp = await getStartCatchUp(env);
-        if (catchUp.length > 0) {
-          const lines = catchUp.map(formatEventLine).join("\n\n");
-          await tg.sendMessage(chatId, `📋 Yaqin orada bo'lib o'tadigan ZOOM tadbirlar:\n\n${lines}`);
-        }
+        await sendAdminWelcome(tg, env, chatId, false);
       } else {
         await tg.sendMessage(chatId, WELCOME_TEXT);
       }
@@ -331,8 +344,8 @@ async function handleCommand(
       }
       const adminName = args.slice(1).join(" ");
       const added = await addAdmin(env, targetId);
-      if (added) await syncAdminMenuButton(tg, env, targetId, true);
       if (adminName.trim()) await setAdminName(env, targetId, adminName);
+      if (added) await sendAdminWelcome(tg, env, targetId, true);
       await tg.sendMessage(chatId, added ? `${targetId} endi admin.` : `${targetId} allaqachon admin edi.`);
       return;
     }
