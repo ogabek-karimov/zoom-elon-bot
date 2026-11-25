@@ -9,9 +9,15 @@ id = "348ca64181424ce6a4c7e07b1950f152"
 [ai]
 binding = "AI"
 
-# Har soatda ishga tushadi (checkAnnouncements) - saytdagi yangi e'lonni tekshirib turadi.
+# Har soatda uch alohida ishga tushish (runScheduledTask): :00 - eslatmalarni yuborish,
+# :20 - saytdan yangi e'lonlarni topish, :40 - kutilayotgan e'lonlarni saytdagi holat bilan
+# solishtirish. Alohida bo'lgani uchun og'ir qism chegaraga yetsa ham eslatmalar to'xtamaydi.
 [triggers]
-crons = ["0 * * * *"]
+crons = ["0 * * * *", "20 * * * *", "40 * * * *"]
+
+# Xato/to'xtashlar Cloudflare panelida saqlanib qolsin (keyin sababini ko'rish uchun).
+[observability]
+enabled = true
 
 [vars]
 # TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, ADMIN_IDS, OWNER_ID bu yerda emas - ular

@@ -1,4 +1,4 @@
-import { checkAnnouncements, formatEventLine, getPending, getStartCatchUp } from "./announcements";
+import { formatEventLine, getPending, getStartCatchUp, runScheduledTask } from "./announcements";
 import { validateInitData } from "./auth";
 import { telegramApi, type InlineKeyboard } from "./telegram";
 import {
@@ -122,8 +122,8 @@ export default {
     return new Response("Not found", { status: 404 });
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(checkAnnouncements(env));
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduledTask(env, event.cron));
   },
 };
 

@@ -114,7 +114,7 @@ interface AnnouncementInfo {
 }
 
 // Eski e'lonlar keyingi sahifalarga surilib ketadi, tadbiri esa hali oldinda bo'lishi mumkin.
-const LISTING_PAGES = 3;
+const LISTING_PAGES = 6;
 
 async function fetchAnnouncementCards(env: Env): Promise<AnnouncementInfo[]> {
   const cards: AnnouncementInfo[] = [];
@@ -128,60 +128,36 @@ async function fetchAnnouncementCards(env: Env): Promise<AnnouncementInfo[]> {
   return cards;
 }
 
+function htmlToText(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+}
+
 /**
- * Scrapes one page of the site's announcements listing for ALL cards on it (~20 per page).
- * The page is plain server-rendered HTML (verified - no client-side JS rendering needed), so
- * HTMLRewriter can extract it directly without a full DOM/browser. Each selector's `element()`
- * callback starts a new slot in its array and `text()` appends into the current (last) slot -
- * since HTMLRewriter fires these strictly in document order, the three arrays end up aligned
- * by card index.
+ * Ro'yxatning bitta sahifasidagi barcha kartalar (~20 ta). HTMLRewriter bilan butun sahifani
+ * tahlil qilish bepul tarifning hisoblash vaqti chegarasini yeb qo'yib, botni to'xtatib qo'ygan -
+ * kartalar bir xil qolipda, shuning uchun har bir karta bo'lagi oddiy regex bilan o'qiladi.
  */
 async function fetchAnnouncementPage(env: Env, page: number): Promise<AnnouncementInfo[]> {
   const pageUrl = new URL(env.ANNOUNCEMENTS_URL);
   pageUrl.searchParams.set("page", String(page));
   const res = await fetch(pageUrl.toString(), { headers: { "User-Agent": USER_AGENT } });
   if (!res.ok) return [];
+  const html = await res.text();
 
-  const hrefs: (string | null)[] = [];
-  const titles: string[] = [];
-  const dates: string[] = [];
-
-  const rewriter = new HTMLRewriter()
-    .on("a.news-card-link", {
-      element(el) {
-        hrefs.push(el.getAttribute("href"));
-      },
-    })
-    .on("h3.news-card-title", {
-      element() {
-        titles.push("");
-      },
-      text(t) {
-        if (titles.length > 0) titles[titles.length - 1] += t.text;
-      },
-    })
-    .on("span.news-card-date", {
-      element() {
-        dates.push("");
-      },
-      text(t) {
-        if (dates.length > 0) dates[dates.length - 1] += t.text;
-      },
-    });
-
-  // .transform() only wires up the handlers - reading the body is what actually drives
-  // the stream through them. The rewritten output itself is discarded (side effects only).
-  await rewriter.transform(res).text();
-
-  const count = Math.min(hrefs.length, titles.length, dates.length);
+  const anchors = [...html.matchAll(/<a\b[^>]*\bclass="news-card-link"[^>]*>/g)];
   const cards: AnnouncementInfo[] = [];
-  for (let i = 0; i < count; i++) {
-    const href = hrefs[i];
-    if (!href) continue;
+  for (let i = 0; i < anchors.length; i++) {
+    const start = anchors[i].index ?? 0;
+    const end = i + 1 < anchors.length ? (anchors[i + 1].index ?? html.length) : html.length;
+    const block = html.slice(start, end);
+    const href = anchors[i][0].match(/\bhref="([^"]*)"/)?.[1];
+    const title = block.match(/<h3\b[^>]*class="news-card-title"[^>]*>([\s\S]*?)<\/h3>/)?.[1];
+    const date = block.match(/<span\b[^>]*class="news-card-date"[^>]*>([\s\S]*?)<\/span>/)?.[1];
+    if (!href || title === undefined) continue;
     cards.push({
-      url: new URL(href, env.ANNOUNCEMENTS_URL).toString(),
-      title: decodeHtmlEntities(titles[i]).trim(),
-      date: decodeHtmlEntities(dates[i]).trim(),
+      url: new URL(decodeHtmlEntities(href), env.ANNOUNCEMENTS_URL).toString(),
+      title: htmlToText(title),
+      date: htmlToText(date ?? ""),
       page,
     });
   }
@@ -198,6 +174,13 @@ async function fetchArticle(url: string): Promise<ArticleFetch> {
       const res = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
       if (res.status === 404) return { kind: "gone" };
       if (res.ok) {
+        const html = await res.text();
+        const marker = html.indexOf('class="blog-content"');
+        if (marker === -1) throw new Error("blog-content not found");
+        const divStart = html.lastIndexOf("<div", marker);
+        // Butun sahifani emas, faqat e'lon matni boshlanadigan bo'lakni tahlil qilamiz - hisoblash vaqtini tejaydi.
+        const fragment = html.slice(divStart === -1 ? marker : divStart, marker + 12000);
+
         let recording = false;
         let seen = 0;
         let text = "";
@@ -214,7 +197,7 @@ async function fetchArticle(url: string): Promise<ArticleFetch> {
           },
         });
 
-        await rewriter.transform(res).text();
+        await rewriter.transform(new Response(fragment)).text();
         const decoded = decodeHtmlEntities(text).trim();
         if (decoded) return { kind: "ok", text: decoded };
       }
@@ -414,7 +397,7 @@ function sameSchedule(a: { isoDate: string; timeText: string }, b: { isoDate: st
 }
 
 const SEEN_KEY = "announcements:seen_urls";
-const SEEN_CAP = 200; // ro'yxat cheksiz o'smasligi uchun - eng eskilari chetlab tashlanadi
+const SEEN_CAP = 400; // 6 sahifadagi 120 karta doim sig'sin; cheksiz o'smasligi uchun eng eskilari chetlab tashlanadi
 const PENDING_KEY = "announcements:pending";
 
 async function getSeenUrls(env: Env): Promise<string[]> {
@@ -477,6 +460,9 @@ export function formatEventLine(ev: PendingEvent): string {
   return `${ev.title}\n🗓 ${ev.isoDate}, ${ev.timeText}\n🔗 ${ev.url}`;
 }
 
+// Bepul tarif chegaralari (50 tashqi so'rov, qisqa hisoblash vaqti) ichida qolish uchun.
+const NEW_CARDS_PER_RUN = 10;
+
 /**
  * Ro'yxatning birinchi LISTING_PAGES sahifasini skanerlaydi va hali ko'rilmagan har bir e'lonni
  * tekshiradi. ZOOM haqida bo'lgan har bir yangi e'lon "kutilayotgan eslatmalar" ro'yxatiga
@@ -498,6 +484,9 @@ async function pollForNewAnnouncements(env: Env): Promise<void> {
     newCards.push({ ...card, url: card.url });
   }
   if (newCards.length === 0) return;
+
+  // Bir ishga tushishda eng yangi NEW_CARDS_PER_RUN tasi; qolganlari "ko'rilmagan" bo'lib qoladi va keyingi soatda olinadi.
+  newCards.splice(NEW_CARDS_PER_RUN);
 
   // Ro'yxatda eng yangisi tepada turadi - eskisidan yangisiga qarab ishlov beramiz, shunda
   // bir nechta yangi e'lon bo'lsa xabarlar xronologik tartibda ketadi.
@@ -575,7 +564,7 @@ async function retractRemovedEvent(env: Env, tg: ReturnType<typeof telegramApi>,
 }
 
 // Bepul tarifda bitta ishga tushishda 50 ta tashqi so'rov chegarasi bor - eslatmalar yuborishga ham joy qolsin.
-const SYNC_CAP = 25;
+const SYNC_CAP = 15;
 
 /**
  * Sayt e'lonni joylagandan keyin ham uni o'chirishi yoki sana/soatini o'zgartirishi mumkin -
@@ -650,6 +639,7 @@ async function sendDueReminders(env: Env): Promise<void> {
   const today = tashkentDateString(0);
   const tomorrow = tashkentDateString(1);
   const hour = tashkentHour();
+  const minute = tashkentMinute();
 
   const tg = telegramApi(env.TELEGRAM_BOT_TOKEN);
 
@@ -666,7 +656,11 @@ async function sendDueReminders(env: Env): Promise<void> {
     const isToday = ev.isoDate === today;
     const isTomorrowAfter17 = ev.isoDate === tomorrow && hour >= 17;
 
-    if (!ev.reminded && (isToday || isTomorrowAfter17)) {
+    // Bugungi tadbirning vaqti o'tib bo'lgan bo'lsa (bot to'xtab qolgan paytda), kechikkan "BUGUN" eslatmasi faqat chalg'itadi.
+    const t = isToday ? parseTimeOfDay(ev.timeText) : null;
+    const alreadyStarted = t !== null && (t.hour < hour || (t.hour === hour && t.minute <= minute));
+
+    if (!ev.reminded && !alreadyStarted && (isToday || isTomorrowAfter17)) {
       const label = isToday ? "BUGUN" : "ertaga";
       // Faqat xabar HAQIQATAN yuborilgan bo'lsagina "reminded" deb belgilaymiz - aks holda
       // (masalan, admin botni hali /start qilmagan bo'lsa) eslatma umuman yetib bormay,
@@ -689,27 +683,21 @@ async function sendDueReminders(env: Env): Promise<void> {
   if (changed) await savePending(env, remaining);
 }
 
+const POLL_CRON = "20 * * * *";
+const SYNC_CRON = "40 * * * *";
+
 /**
- * Runs on the Cron Trigger (har soatda): (1) saytdagi ro'yxatning birinchi sahifalaridan yangi
- * ZOOM e'lonlarni qo'shadi, (2) kutilayotgan tadbirlarni saytdagi hozirgi holat bilan
- * solishtiradi (o'chirilgan / sanasi o'zgargan), (3) vaqti kelganlariga bir marta eslatma
- * yuboradi. Uchalasi mustaqil - biri xato bersa ham qolganlari ishlayveradi. Tartib muhim:
- * eslatma har doim saytdagi eng so'nggi ma'lumot bilan yuborilishi uchun (2) (3)dan oldin.
+ * Cron Trigger'lar (wrangler.toml): :00 - eslatma yuborish, :20 - yangi e'lonlarni topish,
+ * :40 - saytdagi o'zgarishlarni kuzatish. Ilgari uchalasi bitta ishga tushishda edi va og'ir
+ * qismlar bepul tarif chegarasiga yetib, Cloudflare ishni o'rtada to'xtatgani uchun eslatmalar
+ * umuman yuborilmay qolgan - endi har biri o'z chegarasi bilan alohida ishlaydi.
  */
-export async function checkAnnouncements(env: Env): Promise<void> {
+export async function runScheduledTask(env: Env, cron: string): Promise<void> {
   try {
-    await pollForNewAnnouncements(env);
+    if (cron === POLL_CRON) await pollForNewAnnouncements(env);
+    else if (cron === SYNC_CRON) await syncPendingWithSite(env);
+    else await sendDueReminders(env);
   } catch (error) {
-    console.error("pollForNewAnnouncements failed", error);
-  }
-  try {
-    await syncPendingWithSite(env);
-  } catch (error) {
-    console.error("syncPendingWithSite failed", error);
-  }
-  try {
-    await sendDueReminders(env);
-  } catch (error) {
-    console.error("sendDueReminders failed", error);
+    console.error("Scheduled task failed", cron, error);
   }
 }
