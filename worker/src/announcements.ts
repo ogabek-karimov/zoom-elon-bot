@@ -12,6 +12,8 @@ export interface PendingEvent {
   reminded: boolean;
   /** Eslatma yuborilgan bo'lsa, u aynan qaysi chatlarga (va qaysi xabar ID bilan) ketgani - e'lon saytdan o'chirilsa, shu xabarlarni o'chirish uchun. */
   sentTo?: SentMessageRef[];
+  /** Saytdan oxirgi marta qachon qayta tekshirilgani (ms) - navbat bilan tekshirish uchun. */
+  syncedAt?: number;
 }
 
 interface BroadcastResult {
@@ -565,6 +567,7 @@ async function retractRemovedEvent(env: Env, tg: ReturnType<typeof telegramApi>,
 
 // Bepul tarifda bitta ishga tushishda 50 ta tashqi so'rov chegarasi bor - eslatmalar yuborishga ham joy qolsin.
 const SYNC_CAP = 15;
+const SYNC_NEAREST = 7;
 
 /**
  * Sayt e'lonni joylagandan keyin ham uni o'chirishi yoki sana/soatini o'zgartirishi mumkin -
@@ -580,12 +583,15 @@ async function syncPendingWithSite(env: Env): Promise<void> {
 
   const tg = telegramApi(env.TELEGRAM_BOT_TOKEN);
   const today = tashkentDateString(0);
-  const toCheck = new Set(
-    pending
-      .filter((ev) => ev.isoDate >= today)
-      .sort((a, b) => a.isoDate.localeCompare(b.isoDate))
-      .slice(0, SYNC_CAP),
-  );
+  // Eng yaqinlari har safar; qolgan joylar eng uzoq tekshirilmaganlarga - aks holda uzoqdagi tadbir
+  // sanasi yaqinroqqa ko'chirilsa (jonli holat: 25-dek -> 21-dek), bot buni hech qachon sezmasdi.
+  const upcoming = pending.filter((ev) => ev.isoDate >= today).sort((a, b) => a.isoDate.localeCompare(b.isoDate));
+  const nearest = upcoming.slice(0, SYNC_NEAREST);
+  const stalest = upcoming
+    .slice(SYNC_NEAREST)
+    .sort((a, b) => (a.syncedAt ?? 0) - (b.syncedAt ?? 0))
+    .slice(0, SYNC_CAP - nearest.length);
+  const toCheck = new Set([...nearest, ...stalest]);
 
   const remaining: PendingEvent[] = [];
   let changed = false;
@@ -597,6 +603,8 @@ async function syncPendingWithSite(env: Env): Promise<void> {
     }
 
     const article = await fetchArticle(ev.url);
+    ev.syncedAt = Date.now();
+    changed = true;
 
     if (article.kind === "gone") {
       changed = true;
